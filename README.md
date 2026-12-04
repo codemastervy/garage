@@ -2,7 +2,7 @@
 
 Keep track of the car: WOF, rego, servicing and road user charges, fuel economy and what it all costs.
 
-**[Open the app](https://codemastervy.github.io/garage/)**. It\'s the full app, not a demo: nothing to sign up for, and everything you enter is saved in your browser on your device.
+**[Open the app](https://codemastervy.github.io/garage/)**. It's the full app, not a demo: nothing to sign up for, and everything you enter is saved in your browser on your device.
 
 <p>
   <img src="docs/screenshots/laptop.png" alt="garage on a laptop" width="49%">
