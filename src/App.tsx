@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { addMonths, complete, currentOdo, dueList, economy, KIND_LABEL, kmPerDay, monthlyCosts, newVehicle, type Due, type Reminder, type ReminderKind, type Vehicle } from './lib/garage';
+import { addMonths, complete, currentOdo, dueList, economy, historyCsv, isDay, KIND_LABEL, kmPerDay, monthlyCosts, needsAttention, newVehicle, nextDate, parseCents, thirstier, type Due, type Reminder, type ReminderKind, type Vehicle } from './lib/garage';
 import { download, km, money, nice, toIcs, today, useData, validate } from './lib/store';
 
 type SetData = ReturnType<typeof useData>[1];
@@ -7,7 +7,6 @@ const btn = 'h-11 rounded-lg px-4 font-medium';
 const primary = `${btn} bg-accent text-paper font-semibold`;
 const ghost = `${btn} border border-line hover:border-accent`;
 const field = 'mt-1 h-11 w-full rounded-lg border border-line bg-paper px-3';
-const cents = (s: string) => Math.round(Number(s.replace(/[^0-9.]/g, '')) * 100) || 0;
 
 export function App() {
   const [data, setData] = useData();
@@ -26,23 +25,41 @@ export function App() {
         <h1 className="text-3xl font-bold tracking-tight">Garage</h1>
         <div className="flex flex-wrap gap-2">
           {data.vehicles.map((x) => (
-            <button key={x.id} onClick={() => setCurrent(x.id)} className={`h-10 rounded-full border px-4 text-sm font-medium ${x.id === v?.id ? 'border-accent bg-accent-soft text-accent' : 'border-line'}`}>
+            <button key={x.id} onClick={() => setCurrent(x.id)} className={`h-11 rounded-full border px-4 text-sm font-medium ${x.id === v?.id ? 'border-accent bg-accent-soft text-accent' : 'border-line'}`}>
               {x.name}
             </button>
           ))}
           {data.vehicles.length > 0 && (
-            <button onClick={() => setAdding(true)} className="h-10 rounded-full border border-dashed border-line px-4 text-sm">
+            <button onClick={() => setAdding(true)} className="h-11 rounded-full border border-dashed border-line px-4 text-sm">
               + Vehicle
             </button>
           )}
         </div>
       </header>
+      {data.vehicles.length > 1 && !adding && <Attention vehicles={data.vehicles} onPick={setCurrent} />}
       {!v || adding ? (
         <AddVehicle onAdd={add} onCancel={data.vehicles.length ? () => setAdding(false) : undefined} />
       ) : (
         <VehiclePage key={v.id} v={v} update={update} data={data} setData={setData} onDelete={() => setCurrent(null)} />
       )}
     </div>
+  );
+}
+
+/** With several vehicles: what needs doing on any of them, so nothing hides behind a tab. */
+function Attention({ vehicles, onPick }: { vehicles: Vehicle[]; onPick: (id: string) => void }) {
+  const list = needsAttention(vehicles, today());
+  if (!list.length) return <p className="mb-4 text-sm text-muted">Nothing due in the next month on any vehicle.</p>;
+  return (
+    <ul aria-label="Needs doing" className="mb-6 flex flex-wrap gap-2">
+      {list.map(({ v, d }) => (
+        <li key={d.reminder.id}>
+          <button onClick={() => onPick(v.id)} className={`min-h-11 rounded-lg border px-3 py-1 text-left text-sm ${d.status === 'overdue' ? 'border-late bg-late-soft text-late' : 'border-line bg-card'}`}>
+            <b className="font-semibold">{v.name}</b>: {d.reminder.label}, {dueText(d)}
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -55,6 +72,7 @@ function AddVehicle({ onAdd, onCancel }: { onAdd: (v: Vehicle) => void; onCancel
       onSubmit={(e) => {
         e.preventDefault();
         if (!f.name.trim()) return;
+        if ((f.wof && !isDay(f.wof)) || (f.rego && !isDay(f.rego))) return;
         onAdd(newVehicle({ name: f.name.trim(), plate: f.plate.trim(), year: f.year ? Number(f.year) : null, fuel: f.fuel, odo: Number(f.odo) || 0, today: t, wofDate: f.wof || null, regoDate: f.rego || null }));
       }}
       className="max-w-2xl space-y-4 rounded-2xl border border-line bg-card p-6"
@@ -74,7 +92,7 @@ function AddVehicle({ onAdd, onCancel }: { onAdd: (v: Vehicle) => void; onCancel
         </label>
         <label className="text-sm font-medium">
           Year first registered
-          <input value={f.year} onChange={(e) => set({ year: e.target.value.replace(/\D/g, '').slice(0, 4) })} inputMode="numeric" placeholder="2012" className={field} />
+          <input value={f.year} onChange={(e) => set({ year: e.target.value.replace(/\D/g, '').slice(0, 4) })} inputMode="numeric" placeholder="2012" title="Anywhere in the world, for an import" className={field} />
         </label>
         <label className="text-sm font-medium">
           Fuel
@@ -143,6 +161,11 @@ function VehiclePage({ v, update, data, setData, onDelete }: { v: Vehicle; updat
   const odo = currentOdo(v);
   const rate = kmPerDay(v);
   const eco = economy(v.fills);
+  const worse = thirstier(eco);
+  const tanks = eco.stretches.slice(-12);
+  const maxTank = Math.max(...tanks.map((x) => x.per100));
+  const [all, setAll] = useState(false);
+  const [details, setDetails] = useState(false);
   const months = monthlyCosts(v, t);
   const maxMonth = Math.max(1, ...months.map((m) => m.fuel + m.work));
   const year = months.reduce((s, m) => s + m.fuel + m.work, 0);
@@ -163,16 +186,22 @@ function VehiclePage({ v, update, data, setData, onDelete }: { v: Vehicle; updat
             {rate && ` · about ${km(rate * 365)} a year`}
             {v.year && ` · ${v.year}`}
           </p>
+          {v.notes && <p className="mt-1 text-sm whitespace-pre-line text-muted">{v.notes}</p>}
         </div>
+        <div className="flex flex-wrap gap-2">
+        <button onClick={() => setDetails(true)} className={ghost}>
+          Edit details and odometer
+        </button>
         <button onClick={() => download('car-reminders.ics', toIcs(data.vehicles), 'text/calendar')} className={ghost}>
           Add reminders to calendar
         </button>
+        </div>
       </section>
 
       <section>
         <div className="mb-2 flex items-center justify-between">
           <h3 className="text-sm font-semibold tracking-wide text-muted uppercase">Coming up</h3>
-          <button onClick={() => setEditing('new')} className="text-sm text-accent">
+          <button onClick={() => setEditing('new')} className="h-11 px-2 text-sm font-medium text-accent">
             + Reminder
           </button>
         </div>
@@ -184,7 +213,7 @@ function VehiclePage({ v, update, data, setData, onDelete }: { v: Vehicle; updat
                 <span className={`block text-sm ${d.status === 'overdue' ? 'font-medium text-late' : d.status === 'soon' ? 'font-medium text-accent' : 'text-muted'}`}>{dueText(d)}</span>
                 {d.when && <span className="block text-sm text-muted">{d.reminder.dueDate === d.when ? nice(d.when) : `around ${nice(d.when)}`}</span>}
               </button>
-              <button onClick={() => setDoing(d.reminder)} className="mt-3 h-9 self-start rounded-lg border border-line px-3 text-sm hover:border-accent">
+              <button onClick={() => setDoing(d.reminder)} className="mt-3 h-11 self-start rounded-lg border border-line px-3 text-sm hover:border-accent">
                 Done
               </button>
             </li>
@@ -224,6 +253,21 @@ function VehiclePage({ v, update, data, setData, onDelete }: { v: Vehicle; updat
           <p className="mt-2 text-xs text-muted">
             <span className="mr-1 inline-block size-2 rounded-sm bg-accent" /> {v.fuel === 'ev' ? 'Charging' : 'Fuel'} <span className="mr-1 ml-3 inline-block size-2 rounded-sm bg-accent/40" /> Work and fees
           </p>
+          {tanks.length > 1 && (
+            <>
+              <h4 className="mt-5 text-sm font-medium">{unit}/100km, last {tanks.length} full {v.fuel === 'ev' ? 'charges' : 'tanks'}</h4>
+              <div className="mt-2 flex h-16 items-end gap-1">
+                {tanks.map((x, i) => (
+                  <div key={i} className="flex-1 rounded-t bg-accent/70" style={{ height: `${(x.per100 / maxTank) * 100}%` }} title={`${nice(x.date)}: ${x.per100.toFixed(1)} ${unit}/100km`} />
+                ))}
+              </div>
+            </>
+          )}
+          {worse !== null && (
+            <p role="status" className="mt-3 rounded-lg bg-late-soft p-3 text-sm text-late">
+              The last {v.fuel === 'ev' ? 'charge' : 'tank'} was {Math.round(worse * 100)}% thirstier than usual. Tyre pressures are the first thing to check.
+            </p>
+          )}
         </section>
       </div>
 
@@ -233,14 +277,18 @@ function VehiclePage({ v, update, data, setData, onDelete }: { v: Vehicle; updat
           <p className="text-muted">Fill-ups and work done show up here.</p>
         ) : (
           <ul className="divide-y divide-line overflow-hidden rounded-xl border border-line bg-card">
-            {history.slice(0, 50).map((h) => (
+            {history.slice(0, all ? undefined : 50).map((h) => (
               <li key={h.id} className="flex items-center gap-3 px-4 py-3 text-sm">
                 <span className="w-24 shrink-0 text-muted">{nice(h.date)}</span>
                 <span className="min-w-0 flex-1">
                   {h.kind === 'fill' ? (
                     <>
                       {h.f.amount} {unit}
-                      {!h.f.full && ' (part fill)'} <span className="text-muted">· {km(h.f.odo)}</span>
+                      {!h.f.full && ' (part fill)'}{' '}
+                      <span className="text-muted">
+                        · {km(h.f.odo)}
+                        {h.f.amount > 0 && h.f.cost > 0 && ` · ${money(Math.round(h.f.cost / h.f.amount))}/${unit}`}
+                      </span>
                     </>
                   ) : (
                     <>
@@ -251,9 +299,9 @@ function VehiclePage({ v, update, data, setData, onDelete }: { v: Vehicle; updat
                 </span>
                 <span className="font-medium">{money(h.kind === 'fill' ? h.f.cost : h.j.cost)}</span>
                 <button
-                  onClick={() => update((x) => (h.kind === 'fill' ? { ...x, fills: x.fills.filter((f) => f.id !== h.id) } : { ...x, jobs: x.jobs.filter((j) => j.id !== h.id) }))}
-                  className="text-muted hover:text-late"
-                  aria-label="Delete"
+                  onClick={() => confirm(`Delete this entry from ${nice(h.date)}?`) && update((x) => (h.kind === 'fill' ? { ...x, fills: x.fills.filter((f) => f.id !== h.id) } : { ...x, jobs: x.jobs.filter((j) => j.id !== h.id) }))}
+                  className="size-11 text-muted hover:text-late"
+                  aria-label={`Delete ${h.kind === 'fill' ? 'fill-up' : h.j.what}, ${nice(h.date)}`}
                 >
                   ✕
                 </button>
@@ -261,12 +309,22 @@ function VehiclePage({ v, update, data, setData, onDelete }: { v: Vehicle; updat
             ))}
           </ul>
         )}
+        {history.length > 50 && !all && (
+          <button onClick={() => setAll(true)} className={`${ghost} mt-3`}>
+            Show all {history.length}
+          </button>
+        )}
       </section>
 
       <section className="flex flex-wrap gap-2 border-t border-line pt-4">
         <button onClick={() => setDoing({ id: '', kind: 'other', label: 'Other work', dueDate: null, dueKm: null, everyKm: null, everyMonths: null })} className={ghost}>
           Log other work
         </button>
+        {history.length > 0 && (
+          <button onClick={() => download(`${v.name.replace(/[^\w-]+/g, '-').toLowerCase() || 'vehicle'}-history.csv`, historyCsv(v), 'text/csv')} className={ghost}>
+            Download history (CSV)
+          </button>
+        )}
         <button onClick={() => download(`garage-backup-${today()}.json`, JSON.stringify(data), 'application/json')} className={ghost}>
           Back up
         </button>
@@ -304,14 +362,25 @@ function VehiclePage({ v, update, data, setData, onDelete }: { v: Vehicle; updat
       <Dialog open={!!doing} onClose={() => setDoing(null)} title={doing?.id ? `${doing.label} done` : 'Log work'}>
         {doing && (
           <DoneForm
+            v={v}
             r={doing}
             odo={odo}
-            onSave={(job) => {
-              update((x) => (doing.id ? complete(x, doing.id, job) : { ...x, jobs: [{ ...job, id: crypto.randomUUID() }, ...x.jobs] }));
+            onSave={(job, due) => {
+              update((x) => (doing.id ? complete(x, doing.id, job, due) : { ...x, jobs: [{ ...job, id: crypto.randomUUID() }, ...x.jobs] }));
               setDoing(null);
             }}
           />
         )}
+      </Dialog>
+      <Dialog open={details} onClose={() => setDetails(false)} title="Details">
+        <DetailsForm
+          v={v}
+          odo={odo}
+          onSave={(p) => {
+            update((x) => ({ ...x, ...p }));
+            setDetails(false);
+          }}
+        />
       </Dialog>
       <Dialog open={!!editing} onClose={() => setEditing(null)} title={editing === 'new' ? 'New reminder' : 'Edit reminder'}>
         {editing && (
@@ -341,9 +410,12 @@ function FillForm({ v, unit, odo, onAdd }: { v: Vehicle; unit: string; odo: numb
         e.preventDefault();
         const o = Number(f.odo);
         const a = Number(f.amount);
-        if (!o || !a || !f.cost) return setErr('Fill in the odometer, amount and cost.');
+        const cost = parseCents(f.cost);
+        if (!o || !(a > 0) || cost === null) return setErr('Fill in the odometer, amount and cost, as numbers.');
+        if (!isDay(f.date)) return setErr('Pick the date.');
         if (o < odo - 50_000) return setErr(`That's well under the last reading (${km(odo)}). Check the odometer.`);
-        onAdd({ id: crypto.randomUUID(), date: f.date, odo: o, amount: a, cost: cents(f.cost), full: f.full });
+        if (odo > 0 && o > odo + 5000 && !confirm(`That's ${km(o - odo)} more than the last reading (${km(odo)}). Is it right?`)) return;
+        onAdd({ id: crypto.randomUUID(), date: f.date, odo: o, amount: a, cost, full: f.full });
         setF({ date: today(), odo: '', amount: '', cost: '', full: true });
         setErr('');
       }}
@@ -372,20 +444,27 @@ function FillForm({ v, unit, odo, onAdd }: { v: Vehicle; unit: string; odo: numb
         <input type="checkbox" checked={f.full} onChange={(e) => setF({ ...f, full: e.target.checked })} className="size-5 accent-[var(--color-accent)]" />
         Filled right up (needed to work out economy)
       </label>
-      {err && <p className="mt-2 text-sm text-late">{err}</p>}
+      {err && <p role="alert" className="mt-2 text-sm text-late">{err}</p>}
       <button className={`${primary} mt-3`}>Add</button>
     </form>
   );
 }
 
-function DoneForm({ r, odo, onSave }: { r: Reminder; odo: number; onSave: (j: { date: string; odo: number | null; cost: number; what: string }) => void }) {
+function DoneForm({ v, r, odo, onSave }: { v: Vehicle; r: Reminder; odo: number; onSave: (j: { date: string; odo: number | null; cost: number; what: string }, due?: string | null) => void }) {
+  const [err, setErr] = useState('');
+  // What's worked out, until a date is typed in from the new label.
+  const [typed, setTyped] = useState<string | null>(null);
   const [f, setF] = useState({ date: today(), odo: String(odo), cost: '', what: r.id ? r.label : '' });
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        if (!f.what.trim()) return;
-        onSave({ date: f.date, odo: f.odo ? Number(f.odo) : null, cost: cents(f.cost || '0'), what: f.what.trim() });
+        const cost = parseCents(f.cost || '0');
+        if (!f.what.trim()) return setErr('Say what was done.');
+        if (!isDay(f.date)) return setErr('Pick the date it was done.');
+        if (cost === null) return setErr('The cost should be a number, like 189.50.');
+        if (typed && !isDay(typed)) return setErr('Check the next due date.');
+        onSave({ date: f.date, odo: f.odo ? Number(f.odo) : null, cost, what: f.what.trim() }, typed === null ? undefined : typed || null);
       }}
       className="space-y-3"
     >
@@ -407,9 +486,74 @@ function DoneForm({ r, odo, onSave }: { r: Reminder; odo: number; onSave: (j: { 
           <input value={f.cost} onChange={(e) => setF({ ...f, cost: e.target.value })} inputMode="decimal" placeholder="$" className={field} />
         </label>
       </div>
-      {r.id && (r.everyMonths || r.everyKm) && (
-        <p className="text-sm text-muted">
-          The next one will be due {[r.everyMonths && `${r.everyMonths} months`, r.everyKm && km(r.everyKm)].filter(Boolean).join(' or ')} later.
+      {r.id && r.everyMonths && (
+        <label className="block text-sm font-medium">
+          Next due
+          <input type="date" value={typed ?? (isDay(f.date) ? (nextDate(v, r, f.date) ?? '') : '')} onChange={(e) => setTyped(e.target.value)} className={field} />
+          <span className="mt-1 block font-normal text-muted">{r.kind === 'wof' || r.kind === 'rego' ? 'Worked out for you. If the new label says something else, go with the label.' : 'Worked out for you. Change it if you were told something else.'}</span>
+        </label>
+      )}
+      {r.id && r.everyKm && <p className="text-sm text-muted">And again {km(r.everyKm)} later.</p>}
+      {err && (
+        <p role="alert" className="text-sm text-late">
+          {err}
+        </p>
+      )}
+      <button className={primary}>Save</button>
+    </form>
+  );
+}
+
+function DetailsForm({ v, odo, onSave }: { v: Vehicle; odo: number; onSave: (p: Partial<Vehicle>) => void }) {
+  const [f, setF] = useState({ name: v.name, plate: v.plate, year: v.year?.toString() ?? '', fuel: v.fuel, odo: String(odo), notes: v.notes ?? '' });
+  const [err, setErr] = useState('');
+  // The reading is the highest one known, so a lower figure only sticks if it isn't contradicted by the history.
+  const highest = Math.max(0, ...v.fills.map((x) => x.odo), ...v.jobs.map((x) => x.odo ?? 0));
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        const n = Number(f.odo);
+        if (!f.name.trim()) return setErr('Give it a name.');
+        if (n !== odo && n < highest) return setErr(`Your history has a reading of ${km(highest)}. If that one's wrong, delete it from the history first.`);
+        onSave({ name: f.name.trim(), plate: f.plate.trim(), year: f.year ? Number(f.year) : null, fuel: f.fuel, notes: f.notes.trim() || undefined, ...(n !== odo ? { odo: n, odoDate: today() } : {}) });
+      }}
+      className="space-y-3"
+    >
+      <div className="grid grid-cols-2 gap-3">
+        <label className="text-sm font-medium">
+          Name
+          <input value={f.name} onChange={(e) => setF({ ...f, name: e.target.value })} className={field} />
+        </label>
+        <label className="text-sm font-medium">
+          Plate
+          <input value={f.plate} onChange={(e) => setF({ ...f, plate: e.target.value.toUpperCase() })} maxLength={8} className={field} />
+        </label>
+        <label className="text-sm font-medium">
+          Odometer now (km)
+          <input value={f.odo} onChange={(e) => setF({ ...f, odo: e.target.value.replace(/\D/g, '') })} inputMode="numeric" className={field} />
+        </label>
+        <label className="text-sm font-medium">
+          Year first registered
+          <input value={f.year} onChange={(e) => setF({ ...f, year: e.target.value.replace(/\D/g, '').slice(0, 4) })} inputMode="numeric" className={field} />
+        </label>
+        <label className="text-sm font-medium">
+          Fuel
+          <select value={f.fuel} onChange={(e) => setF({ ...f, fuel: e.target.value as Vehicle['fuel'] })} className={field}>
+            <option value="petrol">Petrol</option>
+            <option value="diesel">Diesel</option>
+            <option value="hybrid">Hybrid</option>
+            <option value="ev">Electric</option>
+          </select>
+        </label>
+      </div>
+      <label className="block text-sm font-medium">
+        Notes
+        <textarea value={f.notes} onChange={(e) => setF({ ...f, notes: e.target.value })} rows={3} maxLength={1000} placeholder="Tyre size and pressures, policy number…" className="mt-1 w-full rounded-lg border border-line bg-paper p-3" />
+      </label>
+      {err && (
+        <p role="alert" className="text-sm text-late">
+          {err}
         </p>
       )}
       <button className={primary}>Save</button>
@@ -464,7 +608,7 @@ function ReminderForm({ r, onSave, onDelete }: { r: Reminder | null; onSave: (r:
       <div className="flex gap-2">
         <button className={primary}>Save</button>
         {r && (
-          <button type="button" onClick={() => onDelete(r.id)} className={`${btn} ml-auto text-late hover:bg-late-soft`}>
+          <button type="button" onClick={() => confirm(`Delete the ${r.label} reminder?`) && onDelete(r.id)} className={`${btn} ml-auto text-late hover:bg-late-soft`}>
             Delete
           </button>
         )}
