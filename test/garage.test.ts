@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { addMonths, complete, currentOdo, dueList, economy, kmPerDay, monthlyCosts, newVehicle, wofMonths, type Fill, type Vehicle } from '../src/lib/garage';
+import { addMonths, complete, currentOdo, dueList, economy, historyCsv, isDay, kmPerDay, monthlyCosts, needsAttention, newVehicle, nextDate, parseCents, thirstier, wofMonths, type Fill, type Vehicle } from '../src/lib/garage';
+import { toIcs, validate } from '../src/lib/store';
 
 const fill = (date: string, odo: number, amount: number, cost: number, full = true): Fill => ({ id: date + odo, date, odo, amount, cost, full });
 const car = (): Vehicle => newVehicle({ name: 'Corolla', plate: 'abc123', year: 2012, fuel: 'petrol', odo: 100_000, today: '2026-06-01', wofDate: '2026-12-20', regoDate: '2027-03-01' });
@@ -9,9 +10,17 @@ describe('dates and rules', () => {
     expect(addMonths('2026-08-31', 6)).toBe('2027-02-28');
     expect(addMonths('2026-12-04', -11)).toBe('2026-01-04');
   });
-  it('knows WOF intervals', () => {
-    expect(wofMonths(1998)).toBe(6);
-    expect(wofMonths(2012)).toBe(12);
+  it('knows WOF intervals before and after the rules changed', () => {
+    expect([1998, 2012, 2021, null].map((y) => wofMonths(y, '2026-10-31'))).toEqual([6, 12, 12, 12]);
+    // from 1 Nov 2026: yearly at most, two-yearly if registered from 1 Nov 2019 (2019 itself is unclear, so the shorter one)
+    expect([1998, 2012, 2016, 2019, 2021, null].map((y) => wofMonths(y, '2026-12-24'))).toEqual([12, 12, 12, 12, 24, 12]);
+    // from 1 Nov 2027: two-yearly if registered from 1 Nov 2013, until 14 years old
+    expect([2012, 2013, 2014, 2016, 2021].map((y) => wofMonths(y, '2027-11-01'))).toEqual([12, 12, 24, 24, 24]);
+    expect(wofMonths(2014, '2028-02-01')).toBe(12);
+  });
+  it('knows real dates', () => {
+    expect(isDay('2028-02-29')).toBe(true);
+    for (const bad of ['', '2027-02-29', '20270-01-01', '0202-01-01', null]) expect(isDay(bad)).toBe(false);
   });
   it('sets up a new car with the usual reminders', () => {
     const v = car();
@@ -64,5 +73,83 @@ describe('economy and costs', () => {
       { month: '2026-11', fuel: 9000, work: 0 },
       { month: '2026-12', fuel: 8000, work: 6500 },
     ]);
+  });
+});
+
+describe('renewing', () => {
+  const wof = (due: string | null, everyMonths = 12, year = 2012) => {
+    const v = { ...car(), year };
+    const r = { ...v.reminders[0]!, dueDate: due, everyMonths };
+    return (date: string) => nextDate(v, r, date);
+  };
+  it('keeps the old WOF date only when passing within 14 days of it', () => {
+    expect(wof('2026-12-20')('2026-12-06')).toBe('2027-12-20');
+    expect(wof('2026-12-20')('2026-12-05')).toBe('2027-12-05');
+    expect(wof('2025-06-01')('2026-12-05')).toBe('2027-12-05'); // long expired: not a date that's already gone
+  });
+  it('moves old reminders to the new rules but respects an interval set by hand', () => {
+    expect(wof('2026-12-20', 6, 1998)('2026-12-20')).toBe('2027-12-20');
+    expect(wof('2026-12-20', 12, 2021)('2026-12-20')).toBe('2028-12-20');
+    expect(wof('2026-12-20', 6, 2012)('2026-12-20')).toBe('2027-06-20');
+  });
+  it('uses the date from the label when given', () => {
+    const v = car();
+    expect(complete(v, v.reminders[0]!.id, { date: '2026-12-10', odo: 1, cost: 0, what: 'WOF' }, '2027-11-11').reminders[0]!.dueDate).toBe('2027-11-11');
+  });
+  it('road user charges follow on from the last block, not from the odometer', () => {
+    const v = newVehicle({ name: 'Ute', plate: '', year: 2015, fuel: 'diesel', odo: 50_000, today: '2026-12-01' });
+    const ruc = v.reminders.find((r) => r.kind === 'ruc')!;
+    expect(complete(v, ruc.id, { date: '2026-12-10', odo: 50_600, cost: 8000, what: 'RUC' }).reminders.find((r) => r.kind === 'ruc')!.dueKm).toBe(52_000);
+  });
+});
+
+describe('insights', () => {
+  it('brings together what needs doing on every vehicle, overdue first', () => {
+    const a = { ...car(), name: 'A' };
+    const b = { ...newVehicle({ name: 'B', plate: '', year: 2012, fuel: 'petrol', odo: 1, today: '2026-06-01', wofDate: '2026-12-01' }) };
+    expect(needsAttention([a, b], '2026-12-04').map((x) => [x.v.name, x.d.reminder.kind, x.d.status])).toEqual([
+      ['B', 'wof', 'overdue'],
+      ['A', 'wof', 'soon'],
+    ]);
+  });
+  it('spots a tank that is thirstier than usual', () => {
+    const tanks = (last: number) => economy([0, 1, 2, 3, 4].map((i) => fill(`2026-0${i + 1}-01`, 1000 + i * 500, i === 4 ? last : 35, 1)));
+    expect(thirstier(tanks(42))).toBeCloseTo(0.2);
+    expect(thirstier(tanks(36))).toBeNull();
+    expect(thirstier(economy([]))).toBeNull();
+  });
+  it('exports history safely and reads amounts strictly', () => {
+    const v = { ...car(), fills: [fill('2026-11-02', 1000, 40, 9000)], jobs: [{ id: 'j', date: '2026-12-03', odo: null, cost: 6500, what: '=HYPERLINK("x")' }] };
+    expect(historyCsv(v).split('\r\n').slice(1, 3)).toEqual([`2026-12-03,Work,"'=HYPERLINK(""x"")",,65.00`, '2026-11-02,Fuel,"40 L",1000,90.00']);
+    expect(['$1,250', '45.2', '.5', '12.3.4', 'abc', ''].map(parseCents)).toEqual([125000, 4520, 50, null, null, null]);
+  });
+});
+
+describe('calendar export', () => {
+  it('includes distance reminders on their likely day, with ids that stay the same', () => {
+    const v = { ...car(), name: 'Mum; Dad', fills: [fill('2026-06-01', 100_000, 40, 1), fill('2026-11-28', 109_000, 40, 1)] };
+    const text = toIcs([v], '2026-12-04');
+    expect(text).toContain('SUMMARY:Service due about now: Mum\\; Dad ABC123');
+    expect(text).toContain('DTSTART;VALUE=DATE:20261224');
+    expect(text).toContain(`UID:${v.reminders[0]!.id}@garage`);
+    expect(text.split('\r\n').every((l) => new TextEncoder().encode(l).length <= 75)).toBe(true);
+  });
+});
+
+describe('damaged data', () => {
+  it('drops a fill-up with no date, which used to stop the app opening', () => {
+    const v = car();
+    const d = validate({ vehicles: [{ ...v, fills: [fill('', 1000, 40, 1), fill('2026-07-01', 101_000, 40, 1)] }] });
+    expect(d.vehicles[0]!.fills).toHaveLength(1);
+    expect(dueList(d.vehicles[0]!, '2026-12-04')).toHaveLength(3);
+  });
+  it('copes with a reminder so far off that the date would overflow', () => {
+    const v = { ...car(), fills: [fill('2026-06-01', 100_000, 1, 1), fill('2026-12-01', 100_001, 1, 1)] };
+    v.reminders[2]!.dueKm = 9_999_999;
+    expect(dueList(v, '2026-12-04')).toHaveLength(3);
+  });
+  it('refuses the wrong file', () => {
+    expect(() => validate({})).toThrow("isn't a Garage backup");
+    expect(() => validate({ vehicles: [{ id: '1', name: 'x' }] })).toThrow('damaged');
   });
 });
